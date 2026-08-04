@@ -1,0 +1,5 @@
+=== contracts/verdict_relay.py ===
+{"ok":true,"lint":{"ok":true,"passed":3},"validate":{"ok":true,"contract":"VerdictRelay","methods":13,"view_methods":6,"write_methods":7,"ctor_params":3,"warnings":[{"code":"I200","msg":"py-genlayer: a newer runner is available (1zr6nqk597d97kg0dyxg0shhrykx5v02zjgnyrajapy4wlqvfvwh). See https://github.com/genlayerlabs/genvm/releases for changes."}]}}
+
+=== examples/claim_router.py ===
+{"ok":true,"lint":{"ok":true,"passed":3},"validate":{"ok":true,"contract":"ClaimRouter","methods":5,"view_methods":2,"write_methods":3,"ctor_params":1,"warnings":[{"code":"I200","msg":"py-genlayer: a newer runner is available (1zr6nqk597d97kg0dyxg0shhrykx5v02zjgnyrajapy4wlqvfvwh). See https://github.com/genlayerlabs/genvm/releases for changes."}]}}
