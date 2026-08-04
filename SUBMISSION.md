@@ -18,8 +18,7 @@ Output: `948`
 
 ## Evidence links
 
-- GitHub repo: https://github.com/lolaaa00/verdict-relay (placeholder — repo
-  to be created and pushed; update this link once published)
+- GitHub repo: https://github.com/lolaaa00/verdict-relay
 - StudioNet contract address: `0x302eA5d9B770456d027f413A860e8cD8f3e0e5b1` —
   every write method called against it at least once; full-surface and
   convergence integration tests both pass on live consensus (see README §11
