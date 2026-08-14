@@ -7,15 +7,36 @@ eq_principle call anywhere in this file.
 What it does: a small routing contract for community reports ("this listed
 business is now permanently closed", "this address has an active water
 leak", any short factual claim plus a page that should say so). A citizen
-registers a claim with an evidence URL; the router forwards it to a
-VerdictRelay instance as a request and is *pushed* the verdict later via
-`receive_verdict` - it never polls the relay. Once SUPPORTS is delivered, the
-claim is marked `CONFIRMED`; CONTRADICTS marks it `REFUTED`; UNKNOWN marks it
-`UNRESOLVED` and the citizen may resubmit through the relay's own retry path.
+calls the relay DIRECTLY to open a case (getting `case_id` back synchronously
+in their own transaction - see below for why), then registers that case with
+this router. The router is *pushed* the verdict later via `receive_verdict` -
+it never polls the relay. Once SUPPORTS is delivered, the claim is marked
+CONFIRMED; CONTRADICTS marks it REFUTED; UNKNOWN marks it UNRESOLVED and the
+citizen may resubmit through the relay's own retry path.
+
+Why the citizen calls the relay directly instead of this router forwarding
+the fee on their behalf: GenLayer's own value-safety rules are explicit that
+value sent via a contract-to-contract `emit(value=..., on='finalized')` is
+deducted from the sender immediately and is NOT automatically returned if
+the child transaction fails (wrong fee amount, relay at capacity, etc). An
+earlier version of this example had `file_claim` accept and forward the fee
+on the caller's behalf; if that forwarded call ever failed, the citizen's
+GEN was gone with no refund path, and the claim would sit registered here
+forever with no case actually ever created on the relay - exactly the class
+of stranded-fund gap this repo's other contracts had to fix after finding it
+elsewhere. The fix is not a refund path bolted onto the forwarding pattern;
+it is not forwarding value through an intermediate write at all. The citizen
+pays the relay directly, in their own transaction, and only registers with
+this router - which holds no GEN at any point - once the case genuinely
+exists. `file_claim` then verifies, via a synchronous view() call back to
+the relay, that the caller really is that case's requester and that this
+router really is the case's configured callback, closing the alternative
+risk of one citizen registering a case they don't own to hijack another
+citizen's still-pending verdict.
 
 This is the push-based integration pattern the relay is designed for (see
-../docs/DESIGN.md section 6): implement one callback method, call one write
-method, done. The router holds no GEN and makes no judgement of its own - it
+../docs/DESIGN.md section 6): implement one callback method, read one view,
+call one write method, done. The router makes no judgement of its own - it
 only reacts to a verdict it did not compute.
 """
 
@@ -27,10 +48,12 @@ from genlayer import *
 @gl.contract_interface
 class IVerdictRelay:
     class View:
-        pass
+        def get_case(
+            self, case_id: u256
+        ) -> tuple[Address, Address, str, str, u8, str, str, str, u256, str, str]: ...
 
     class Write:
-        def request_verdict(self, criterion: str, evidence_url: str, callback: Address) -> u256: ...
+        pass
 
 
 CLAIM_PENDING = 0
@@ -64,37 +87,48 @@ class ClaimRouter(gl.Contract):
         self.relay = relay
         self.next_claim_id = u256(1)
 
-    @gl.public.write.payable
-    def file_claim(self, description: str, evidence_url: str) -> u256:
+    @gl.public.write
+    def file_claim(self, case_id: u256, description: str) -> u256:
         if not isinstance(description, str) or not description.strip():
             raise gl.vm.UserError("EXPECTED: description must be non-empty")
         if len(self.claim_order) >= MAX_CLAIMS:
             raise gl.vm.UserError("EXPECTED: router is at capacity")
+        if case_id in self.case_to_claim:
+            raise gl.vm.UserError("EXPECTED: this case id is already registered to a claim")
 
         reporter = gl.message.sender_address
         reporter = reporter if isinstance(reporter, Address) else Address(reporter)
+        self_address = gl.message.contract_address
+        self_address = self_address if isinstance(self_address, Address) else Address(self_address)
+
+        # Synchronous view() call back to the relay - proves the case
+        # genuinely exists, that the caller is really its requester (not
+        # someone registering a case they don't own to hijack a verdict
+        # meant for another citizen), and that this router is really the
+        # callback the case was opened against.
+        relay_proxy = IVerdictRelay(self.relay)
+        case = relay_proxy.view().get_case(case_id)
+        case_requester = case[0]
+        case_requester = case_requester if isinstance(case_requester, Address) else Address(case_requester)
+        case_callback = case[1]
+        case_callback = case_callback if isinstance(case_callback, Address) else Address(case_callback)
+
+        if bytes(case_requester.as_bytes) != bytes(reporter.as_bytes):
+            raise gl.vm.UserError("EXPECTED: caller did not request this case on the relay")
+        if bytes(case_callback.as_bytes) != bytes(self_address.as_bytes):
+            raise gl.vm.UserError("EXPECTED: this router is not the callback configured for this case")
 
         claim_id = self.next_claim_id
         self.next_claim_id = u256(int(self.next_claim_id) + 1)
 
-        # forward the fee this call received straight to the relay as the
-        # request_verdict fee; the relay's callback target is this contract
-        self_address = gl.message.contract_address
-        relay_proxy = IVerdictRelay(self.relay)
-        case_id = relay_proxy.emit(value=gl.message.value, on="finalized").request_verdict(
-            description, evidence_url, self_address
-        )
-        # emit() is asynchronous and does not return a usable value at call
-        # time on a real network the same way a synchronous view does; we
-        # still record a placeholder row keyed by claim_id immediately and
-        # let receive_verdict correlate by scanning - see note below.
         claim_slot = self.claims.get_or_insert_default(claim_id)
         claim_slot.reporter = reporter
+        claim_slot.relay_case_id = case_id
         claim_slot.description = description[:500]
         claim_slot.status = u8(CLAIM_PENDING)
         claim_slot.verdict_reason = ""
-        claim_slot.relay_case_id = u256(0)  # unknown until case_id resolves; see receive_verdict
         self.claim_order.append(claim_id)
+        self.case_to_claim[case_id] = claim_id
         return claim_id
 
     @gl.public.write
@@ -108,11 +142,11 @@ class ClaimRouter(gl.Contract):
 
         claim_id = self.case_to_claim.get(case_id)
         if claim_id is None:
-            # No claim was pre-registered against this case id (e.g. a case
-            # opened directly against the relay by someone else, routed here
-            # by mistake, or a case this router never issued). Silently
-            # ignore rather than raise - an unexpected push must never be
-            # able to revert the relay's own already-finalized transaction.
+            # No claim was registered against this case id (e.g. a case
+            # opened directly against the relay by someone who never called
+            # file_claim here). Silently ignore rather than raise - an
+            # unexpected push must never be able to revert the relay's own
+            # already-finalized transaction.
             return
 
         claim = self.claims.get(claim_id)
@@ -126,26 +160,6 @@ class ClaimRouter(gl.Contract):
         else:
             claim.status = u8(CLAIM_UNRESOLVED)
         claim.verdict_reason = reason[:200]
-
-    @gl.public.write
-    def register_case_mapping(self, claim_id: u256, case_id: u256) -> None:
-        """Correlates a relay-issued case_id back to our claim_id. Needed
-        because `emit()` is fire-and-forget: the caller who filed the claim
-        reads the relay's CaseRequested event or its own transaction receipt
-        off-chain to learn the case_id, then calls this once. Restricted to
-        the claim's own reporter so nobody can hijack another claim's
-        mapping."""
-        claim = self.claims.get(claim_id)
-        if claim is None:
-            raise gl.vm.UserError("EXPECTED: unknown claim id")
-        caller = gl.message.sender_address
-        caller = caller if isinstance(caller, Address) else Address(caller)
-        if bytes(caller.as_bytes) != bytes(claim.reporter.as_bytes):
-            raise gl.vm.UserError("EXPECTED: only the reporter may register the case mapping")
-        if int(claim.relay_case_id) != 0:
-            raise gl.vm.UserError("EXPECTED: mapping already registered")
-        claim.relay_case_id = case_id
-        self.case_to_claim[case_id] = claim_id
 
     @gl.public.view
     def get_claim(self, claim_id: u256) -> tuple[Address, u256, str, u8, str]:

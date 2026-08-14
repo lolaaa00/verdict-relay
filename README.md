@@ -196,23 +196,40 @@ terminal state leaves a fee with no defined destination.
 
 ## 7. Why another contract would actually import this
 
-Complete consumer integration, in nine lines (full version in
+Complete consumer integration, in well under ten lines (full version in
 `examples/claim_router.py`, which contains none of the relay's own
 machinery — no fetch, no prompt, no eq_principle):
 
 ```python
-@gl.contract_interface
-class IVerdictRelay:
-    class Write:
-        def request_verdict(self, criterion: str, evidence_url: str, callback: Address) -> u256: ...
+# The requester (an EOA, or another contract acting through its own
+# externally-triggered transaction) calls the relay DIRECTLY and pays the
+# fee themselves - never forwarded through an intermediate contract write.
+# GenLayer's own value-safety rules say a value sent via a contract-to-
+# contract emit(value=..., on='finalized') is deducted immediately and NOT
+# auto-returned if the child call fails; forwarding it on a caller's behalf
+# creates an unrecoverable-loss risk with no refund path. Paying the relay
+# directly avoids that risk entirely - the consumer contract below never
+# holds GEN at any point.
+case_id = relay.connect(citizen).request_verdict(
+    criterion, evidence_url, consumer_contract_address
+).transact(value=fee)   # case_id is returned synchronously in this call's own receipt
 
-case_id = IVerdictRelay(relay_addr).emit(value=fee, on='finalized').request_verdict(
-    "the page confirms X", "https://...", gl.message.contract_address
-)
+# The consumer then just registers that it's the case's real, verified
+# owner - a synchronous view() call back to the relay proves the caller
+# genuinely requested this case and that this contract is its configured
+# callback, closing off one citizen registering a case they don't own to
+# hijack another citizen's still-pending verdict:
+@gl.public.write
+def register_case(self, case_id: u256) -> None:
+    case = relay_proxy.view().get_case(case_id)
+    assert case.requester == gl.message.sender_address
+    assert case.callback == gl.message.contract_address
+    ...  # record case_id against whatever local bookkeeping this consumer needs
 
 @gl.public.write
 def receive_verdict(self, case_id: u256, verdict: str, confidence: str, reason: str) -> None:
-    ...  # act on verdict; caller is guaranteed to be the relay you configured
+    assert gl.message.sender_address == relay_address  # only the configured relay may push
+    ...  # act on verdict
 ```
 
 The same relay instance (or a `spawn_relay`-minted sibling with its own fee
@@ -306,8 +323,45 @@ exactly 200 characters after a 5000-character model response, and
 `test_get_case_ids_is_paginated_and_bounded` asserts an exact two-then-one
 page split across three real stored cases.
 
+**Worked-example flow, full and real** — `examples/claim_router.py`
+deployed at `0x772b34d23a0246A9a0d140D656B6E0a72b25d946` against a relay at
+`0x78D46Ff6F98825c3D180771aB1903CE6B0C1a804`: a citizen called
+`request_verdict` directly on the relay (not forwarded through
+`ClaimRouter`, see §12), a stranger's attempt to register that same case
+was correctly refused, the real requester's registration succeeded via a
+genuine synchronous `view()` call back to the relay, a duplicate
+registration attempt was correctly refused, and `resolve()` ran a real
+82.5s consensus round returning `SUPPORTS`/`HIGH` — which the relay then
+pushed into `ClaimRouter` via its deferred `on='finalized'` callback,
+flipping the claim's status to `CONFIRMED` with the real judged reason
+text attached, observed via a follow-up `get_claim` read.
+
 ## 12. Honest limits
 
+- **The worked example (`ClaimRouter`) originally accepted the citizen's
+  fee itself and forwarded it to the relay via `emit(value=..., on='finalized')`
+  on the citizen's behalf.** GenLayer's own value-safety rules say value
+  sent that way is deducted immediately and NOT auto-returned if the child
+  call fails (wrong fee, relay at capacity) — a real, unrecoverable-loss
+  risk with no refund path, discovered on review rather than by a live
+  failure. Fixed by redesigning the flow entirely rather than bolting a
+  refund path onto the forwarding pattern: the citizen now pays the relay
+  *directly* (getting `case_id` back synchronously in their own
+  transaction), and `ClaimRouter` only ever does bookkeeping — it holds no
+  GEN at any point. `register_case_mapping` (a separate call the citizen
+  had to remember to make afterward) was removed entirely; `file_claim`
+  now verifies via a synchronous `view()` call back to the relay that the
+  caller genuinely requested the case and that this router is genuinely
+  its configured callback, which also closes a case-hijacking vector the
+  original design didn't have to consider at all.
+- **A second real gap surfaced while proving the redesigned flow live**:
+  the integration test read `ClaimRouter`'s state immediately after
+  `resolve()`'s own transaction reached `ACCEPTED`, but the relay's push
+  into the consumer happens via a deferred `emit(on='finalized')` message
+  that only fires once `resolve()` itself reaches the later `FINALIZED`
+  stage — the read was premature, not the push broken. Fixed by waiting
+  for `wait_transaction_status=TransactionStatus.FINALIZED` and
+  `wait_triggered_transactions=True` on that call.
 - **A real bug was found and fixed while running the first StudioNet
   attempt, not before:** the full-surface test compared a `get_config()`
   address field with `.lower()`, which works in direct mode (a plain

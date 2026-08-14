@@ -38,6 +38,13 @@ def _patch_genlayer_provider_retries():
                     or "bad record mac" in msg
                     or "record layer failure" in msg
                     or "ConnectionError" in msg
+                    # "ConnectionResetError" does NOT contain "ConnectionError"
+                    # as a substring ("Reset" sits between them) - discovered
+                    # the hard way when a real connection-reset failure slipped
+                    # straight past this check instead of being retried.
+                    or "ConnectionReset" in msg
+                    or "Connection aborted" in msg
+                    or "Connection reset by peer" in msg
                 )
                 if not transient or attempt == _max_attempts - 1:
                     raise
