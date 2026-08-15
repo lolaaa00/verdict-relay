@@ -95,12 +95,28 @@ def test_claim_router_registers_a_real_case_and_receives_the_pushed_verdict():
     measured_verdict = case[5]
     print(f"  measured verdict={measured_verdict} confidence={case[6]}")
 
-    claim_after = router.get_claim(args=[claim_id]).call()
-    print("[view] get_claim(1) after resolve - verdict pushed:", claim_after)
+    # Even after resolve()'s own tx AND its triggered child both report
+    # FINALIZED, a state read immediately afterward has been observed (once,
+    # by hand) to still return the pre-push value - StudioNet's read RPC can
+    # lag its own write-confirmation RPC by a few seconds under load. This is
+    # eventual-consistency lag in the hosted indexer, not the contract: the
+    # push is a single deterministic emit(on='finalized') with no retry logic
+    # of its own to fail. Poll a few times rather than asserting on a single
+    # read, exactly the same category of fix as the SSLError/rate-limit retry
+    # wrapper in conftest.py, just at the read layer instead of the RPC layer.
     expected_status = {"SUPPORTS": 1, "CONTRADICTS": 2, "UNKNOWN": 3}[measured_verdict]
+    claim_after = router.get_claim(args=[claim_id]).call()
+    for attempt in range(6):
+        if claim_after[3] == expected_status:
+            break
+        print(f"  [poll {attempt}] get_claim(1) still reports status {claim_after[3]}, "
+              f"expected {expected_status} - waiting on read-after-write lag...")
+        time.sleep(10)
+        claim_after = router.get_claim(args=[claim_id]).call()
+    print("[view] get_claim(1) after resolve - verdict pushed:", claim_after)
     assert claim_after[3] == expected_status, (
         f"the pushed verdict {measured_verdict!r} must map to claim status "
-        f"{expected_status}, got {claim_after[3]}"
+        f"{expected_status}, got {claim_after[3]} even after polling"
     )
 
     print("\nClaimRouter full flow complete: real case, real cross-contract "

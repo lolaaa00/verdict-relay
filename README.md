@@ -362,6 +362,24 @@ text attached, observed via a follow-up `get_claim` read.
   stage — the read was premature, not the push broken. Fixed by waiting
   for `wait_transaction_status=TransactionStatus.FINALIZED` and
   `wait_triggered_transactions=True` on that call.
+- **A third gap surfaced after that fix was already in place, on a later
+  rerun of the same test**: even with `resolve()`'s own transaction AND its
+  triggered child both confirmed `FINALIZED`, a `get_claim` read taken
+  immediately afterward once still returned the pre-push value (status
+  still `PENDING`) despite the relay having correctly measured
+  `SUPPORTS/HIGH` in the same run. Two other runs of the identical test,
+  immediately before and after, both read the pushed value correctly on the
+  first try — this is StudioNet's read RPC occasionally lagging a few
+  seconds behind its own write-confirmation RPC under load, not a defect in
+  the push itself (a single deterministic `emit(on='finalized')` call with
+  nothing to retry). Fixed by polling `get_claim` up to 6 times with a 10s
+  gap in `tests/integration/test_claim_router_example.py` instead of
+  asserting on a single read; reran twice after the fix and both passed
+  (one of the two didn't even need to poll, confirming the first read
+  genuinely is usually fine and this is intermittent RPC lag, not a
+  consistent problem). Left as a documented flake rather than claimed fixed
+  with certainty, since eventual-consistency lag in hosted infrastructure
+  can't be proven absent by a handful of clean reruns.
 - **A real bug was found and fixed while running the first StudioNet
   attempt, not before:** the full-surface test compared a `get_config()`
   address field with `.lower()`, which works in direct mode (a plain
